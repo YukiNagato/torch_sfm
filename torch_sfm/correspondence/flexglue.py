@@ -162,11 +162,14 @@ class FlexGlueMatcher(Matcher):
                 from flexglue import FlexGlue
                 kw = {} if self.config.weights is None else {'weights': self.config.weights}
                 kw['n_layers'] = self.config.n_layers
-            self.model = FlexGlue(describe=False, refine=False,
+            model = FlexGlue(describe=False, refine=False,
                 min_covisibility=self.config.min_covisibility,
                 early_stop_decay=self.config.early_stop_decay,
                 filter_threshold=self.config.filter_threshold,
                 max_distance_px=self.config.max_distance_px, **kw).eval().to(self.device)
+            if self.config.backend == 'fp8':
+                model.compile(mode='reduce-overhead')
+            self.model = model
         # A packed checkpoint retains all layers; truncate at inference time.
         depth = {'n_layers': self.config.n_layers} if self.config.backend == 'fp8' else {}
         pred = self.model.match(self._input(frame0), self._input(frame1), sparse=True, **depth)
