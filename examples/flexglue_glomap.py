@@ -20,7 +20,8 @@ The default tiled_belady schedule groups pairs for feature reuse and evicts the
 image needed furthest in the future.
 --gpu-cache-images sets the capacity.
 The matcher uses covisibility early exit with decay 0.5.
-No torch.compile is used. Scores and rejection flags persist in pair
+The FP8 backend compiles the matcher in reduce-overhead mode on first use.
+Scores and rejection flags persist in pair
 cache metadata. Changing the covisibility threshold invalidates matches;
 changing detector/backbone settings also invalidates features. Use a new
 workspace when changing the image list or replacing model weights in place.
