@@ -40,6 +40,26 @@ def reprojection(source, target, log_depth, ray, intrinsics, observed):
     return local[..., :2] / z * intrinsics[..., :2] + intrinsics[..., 2:] - observed
 
 
+def reprojection_jacobian(source, target, log_depth, ray, intrinsics, observed):
+    """Raw tangent blocks for right rotation increments and world-space camera centers."""
+    offset = source[:3].T @ (log_depth.exp() * ray)
+    relative = source[3] + offset - target[3]
+    local = target[:3] @ relative
+    z = local[2].clamp_min(.01)
+    # Derivative of the pixel coordinates with respect to the world-space point.
+    dz = (local[:2] / z) * (local[2] >= .01)
+    projection = (intrinsics[:2] / z)[:, None] * (target[:2] - dz[:, None] * target[2])
+    source_rot = torch.linalg.cross(projection, offset.expand_as(projection))
+    target_rot = torch.linalg.cross(relative.expand_as(projection), projection)
+    source_block = torch.cat((source_rot * source[4], projection * source[5]), -1)
+    target_block = torch.cat((target_rot * target[4], -projection * target[5]), -1)
+    return source_block, target_block, (projection @ offset)[:, None]
+
+
+def depth_prior_jacobian(log_depth, initial_log_depth):
+    return (torch.ones_like(log_depth).reshape(1, 1),)
+
+
 def pixel_rays(xy, intrinsics):
     ray_xy = (xy - intrinsics[..., 2:]) / intrinsics[..., :2]
     return torch.cat((ray_xy, torch.ones_like(ray_xy[..., :1])), dim=-1)
@@ -101,10 +121,10 @@ def refine_poses(camera_to_world, depth, intrinsics, sizes, matches, *, match_si
         problem = tls.Problem(dict(poses=state, log_depth=log_z[rays_used]), manifolds=dict(poses=_PoseVar))
         problem.add_residual(reprojection, ('poses', source), ('poses', dest), ('log_depth', depth_idx),
                              rays, K[dest], pixels[active], loss=CauchyLoss(3.), weights=confidence[active],
-                             jac_mode='reverse', batch_size=65536)
+                             jacobian_fn=reprojection_jacobian, batch_size=65536)
         problem.add_residual(depth_prior, ('log_depth', torch.arange(len(rays_used))), prior[rays_used],
-                             loss=CauchyLoss(.3), batch_size=65536)
-        solution = problem.solve(linear_solver='schur_dense', eliminate='log_depth',
+                             loss=CauchyLoss(.3), jacobian_fn=depth_prior_jacobian, batch_size=65536)
+        solution = problem.solve(linear_solver='schur_dense', eliminate='log_depth', normal_blocks_backend='warp',
                                  trust_region=tls.TrustRegionConfig(strategy='adaptive', damping_mode='diagonal'),
                                  termination=tls.TerminationConfig(max_iterations=iterations, cost_tolerance=1e-6))
         state, log_z[rays_used] = solution['poses'], solution['log_depth']
