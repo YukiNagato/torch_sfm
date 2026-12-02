@@ -1,5 +1,8 @@
 """RoMa v2 and FlexGlue measurements on a common, pixel-centered source grid."""
+from dataclasses import dataclass
 from functools import lru_cache
+from math import isfinite
+from typing import Literal
 
 import numpy as np
 from PIL import Image
@@ -9,15 +12,39 @@ from torch.nn import functional as F
 MATCH_SIZE = 512
 
 
+@dataclass
+class DenseRoMaConfig:
+    setting: Literal['turbo', 'fast', 'base', 'precise'] = 'fast'
+    min_overlap: float = .75  # per-point overlap confidence
+    max_distance_px: float = 3.  # cycle error in the 512×512 measurement frame
+
+
+@dataclass
+class DenseFlexGlueConfig:
+    feature_resize: int = 640  # square descriptor input
+    min_covisibility: float = .9
+    filter_threshold: float = .75
+    early_stop_decay: float | None = None
+    max_distance_px: float = 3.  # cycle error in the 512×512 measurement frame
+
+    def stride(self, grid):
+        if self.feature_resize <= 0 or self.feature_resize % 32 or self.feature_resize % grid:
+            raise ValueError(f'feature_resize must be positive and divisible by 32 and grid size {grid}')
+        return self.feature_resize // grid
+
+
 def rgb_tensor(path):
     with Image.open(path) as image:
         return torch.from_numpy(np.array(image.convert('RGB'))).permute(2, 0, 1).cuda()
 
 
-def roma_predictions(images, sizes, pairs, grid):
+def roma_predictions(images, sizes, pairs, grid, config=None):
     from romav2 import RoMaV2
 
-    model = RoMaV2(RoMaV2.Cfg(setting='fast'))
+    cfg = DenseRoMaConfig() if config is None else config
+    if not 0 <= cfg.min_overlap <= 1 or not isfinite(cfg.max_distance_px) or cfg.max_distance_px <= 0:
+        raise ValueError('RoMa min_overlap must be in [0, 1] and max_distance_px must be positive and finite')
+    model = RoMaV2(RoMaV2.Cfg(setting=cfg.setting))
     model.bidirectional = True
     coord = (torch.arange(grid, device='cuda') + .5) * (2 / grid) - 1
     y, x = torch.meshgrid(coord, coord, indexing='ij')
@@ -37,14 +64,18 @@ def roma_predictions(images, sizes, pairs, grid):
             xy = warps[d]
             score = sample(prediction[f'overlap_{d}'], query)[..., 0]
             error = (sample(warps[reverse], xy) - query).norm(dim=-1) * (MATCH_SIZE / 2)
-            valid = (score >= .75) & (error < 3.) & (xy.abs() < 1).all(-1)
+            valid = (score >= cfg.min_overlap) & (error < cfg.max_distance_px) & (xy.abs() < 1).all(-1)
             yield s, t, (xy + 1) * (MATCH_SIZE / 2), valid, score
 
 
-def flexglue_predictions(images, sizes, pairs, grid):
+def flexglue_predictions(images, sizes, pairs, grid, config=None):
     from flexglue import DINOv3Descriptor, FlexGlue
 
-    descriptor = DINOv3Descriptor(resize=(640, 640), describe=False).eval().cuda()
+    cfg = DenseFlexGlueConfig() if config is None else config
+    stride = cfg.stride(grid)
+    if not (0 <= cfg.min_covisibility <= 1 and 0 <= cfg.filter_threshold <= 1 and cfg.max_distance_px >= 0):
+        raise ValueError('Invalid FlexGlue covisibility, confidence or cycle threshold')
+    descriptor = DINOv3Descriptor(resize=(cfg.feature_resize,) * 2, describe=False).eval().cuda()
     features = []
     for image in images:
         rgb = rgb_tensor(image.image_path)[None].float() / 255
@@ -56,8 +87,9 @@ def flexglue_predictions(images, sizes, pairs, grid):
         i, j = zip(*pairs[start:start + 2])
         data = [dict(features=torch.stack([features[k] for k in ids]).cuda(), image_size=sizes[list(ids)])
                 for ids in (i, j)]
-        prediction = model.match_dense(*data, coarse_stride=640 // grid, min_covisibility=.9,
-                                       filter_threshold=.75, max_distance_px=3 * 640 / MATCH_SIZE)
+        prediction = model.match_dense(*data, coarse_stride=stride, min_covisibility=cfg.min_covisibility,
+                                       early_stop_decay=cfg.early_stop_decay, filter_threshold=cfg.filter_threshold,
+                                       max_distance_px=cfg.max_distance_px * cfg.feature_resize / MATCH_SIZE)
         for d, (src, dst) in enumerate(((i, j), (j, i))):
             for row, (s, t) in enumerate(zip(src, dst)):
                 xy = prediction[f'dense_p2d{d}_i{1-d}'][row] * (MATCH_SIZE / sizes[t])
@@ -75,7 +107,7 @@ def allowed_pixels(mask, xy, size):
 
 
 @torch.inference_mode()
-def dense_matches(images, sizes, edges, grid, matcher):
+def dense_matches(images, sizes, edges, grid, matcher, *, flexglue=None, romav2=None):
     from raco import RaCo
     from scipy.spatial import cKDTree
 
@@ -105,9 +137,10 @@ def dense_matches(images, sizes, edges, grid, matcher):
     del detector
     requested = set(edges)
     pairs = sorted({tuple(sorted(e)) for e in requested})
-    predict = roma_predictions if matcher == 'romav2' else flexglue_predictions
+    predictions = (roma_predictions(images, sizes, pairs, grid, romav2) if matcher == 'romav2'
+                   else flexglue_predictions(images, sizes, pairs, grid, flexglue))
     rows = dict(anchor=[], target=[], pixels=[], confidence=[])
-    for s, t, xy, valid, score in predict(images, sizes, pairs, grid):
+    for s, t, xy, valid, score in predictions:
         if (s, t) not in requested:
             continue
         idx = (valid.flatten().cpu() & source_allowed[s]).nonzero().flatten()

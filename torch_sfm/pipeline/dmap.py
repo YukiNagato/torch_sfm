@@ -1,5 +1,5 @@
 """Refine initial camera poses and depth maps from a TorchSfM dataset manifest."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
 
@@ -8,7 +8,8 @@ from PIL import Image
 import torch
 from torch.nn import functional as F
 
-from torch_sfm.geometry.dense_ba import refine_poses
+from torch_sfm.correspondence.dense import DenseFlexGlueConfig, DenseRoMaConfig
+from torch_sfm.geometry.dense_ba import DenseBAConfig, refine_poses
 from torch_sfm.geometry.view_graph import frustum_overlap, select_pairs
 from torch_sfm.io.manifest import DatasetManifest
 from torch_sfm.prior import vggt_omega
@@ -104,6 +105,9 @@ class DMapConfig:
     neighbors: int = 8
     omega_checkpoint: Path | None = None
     export_colmap: bool = True
+    flexglue: DenseFlexGlueConfig = field(default_factory=DenseFlexGlueConfig)
+    ba: DenseBAConfig = field(default_factory=DenseBAConfig)
+    romav2: DenseRoMaConfig = field(default_factory=DenseRoMaConfig)
 
     def __post_init__(self):
         if self.correspondence_method not in ('romav2', 'flexglue'):
@@ -131,14 +135,15 @@ class DMapPipeline:
 
     def get_correspondences(self, sizes, pairs, grid):
         from torch_sfm.correspondence.dense import dense_matches
-        return dense_matches(self.dataset.images, sizes, pairs, grid, self.cfg.correspondence_method)
+        return dense_matches(self.dataset.images, sizes, pairs, grid, self.cfg.correspondence_method,
+                             flexglue=self.cfg.flexglue, romav2=self.cfg.romav2)
 
     def run(self):
         grid = 64
         poses, depths, intrinsics, sizes = initialize(self.dataset, grid, self.cfg.omega_checkpoint)
         pairs = self.get_view_pairs(poses, depths, intrinsics, sizes)
         matches = self.get_correspondences(sizes, pairs, grid)
-        result = refine_poses(poses, depths, intrinsics, sizes, matches)
+        result = refine_poses(poses, depths, intrinsics, sizes, matches, config=self.cfg.ba)
         images = self.dataset.images
         c2w = result['camera_to_world']
         result.update(image_paths=[str(im.image_path) for im in images], rotations=c2w[:, :3, :3].mT,

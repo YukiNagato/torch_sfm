@@ -1,11 +1,22 @@
 """Pose and ray-anchored log-depth bundle adjustment."""
 from dataclasses import dataclass
+import math
 
 import torch
 import torchls as tls
 from torchls.losses import Loss
 
 from .bundle_adjustment import _PoseVar
+
+
+@dataclass
+class DenseBAConfig:
+    max_iterations: int = 100  # per round
+    thresholds_px: tuple[float, ...] = (2., 1.)  # one additional BA round per threshold
+    reprojection_scale_px: float = 3.
+    depth_prior_scale: float = .3  # Cauchy scale in log-depth units
+    depth_prior_weight: float = 1.
+    cost_tolerance: float = 1e-6
 
 
 @dataclass(frozen=True)
@@ -82,8 +93,16 @@ def is_connected(sources, targets, image_count):
 
 
 def refine_poses(camera_to_world, depth, intrinsics, sizes, matches, *, match_size=512,
-                 iterations=100, thresholds=(2., 1.)):
+                 iterations=None, thresholds=None, config=None):
     """Optimize on CUDA. Input intrinsics use original pixels, matches use match_size pixels."""
+    cfg = DenseBAConfig() if config is None else config
+    iterations = cfg.max_iterations if iterations is None else iterations
+    thresholds = cfg.thresholds_px if thresholds is None else tuple(thresholds)
+    if iterations < 1 or any(not math.isfinite(x) or x <= 0 for x in
+                             (cfg.reprojection_scale_px, cfg.depth_prior_scale, *thresholds)):
+        raise ValueError('BA needs positive iterations, Cauchy scales and pixel thresholds')
+    if any(not math.isfinite(x) or x < 0 for x in (cfg.cost_tolerance, cfg.depth_prior_weight)):
+        raise ValueError('Cost tolerance and depth prior weight must be nonnegative and finite')
     poses = camera_to_world.cuda().double()
     grid = depth.shape[-1]
     initial_depth = depth.cuda().double().flatten()
@@ -120,13 +139,14 @@ def refine_poses(camera_to_world, depth, intrinsics, sizes, matches, *, match_si
         rays = pixel_rays(xy, K[rays_used // grid**2])[depth_idx]
         problem = tls.Problem(dict(poses=state, log_depth=log_z[rays_used]), manifolds=dict(poses=_PoseVar))
         problem.add_residual(reprojection, ('poses', source), ('poses', dest), ('log_depth', depth_idx),
-                             rays, K[dest], pixels[active], loss=CauchyLoss(3.), weights=confidence[active],
+                             rays, K[dest], pixels[active], loss=CauchyLoss(cfg.reprojection_scale_px), weights=confidence[active],
                              jacobian_fn=reprojection_jacobian, batch_size=65536)
         problem.add_residual(depth_prior, ('log_depth', torch.arange(len(rays_used))), prior[rays_used],
-                             loss=CauchyLoss(.3), jacobian_fn=depth_prior_jacobian, batch_size=65536)
+                             loss=CauchyLoss(cfg.depth_prior_scale, cfg.depth_prior_weight),
+                             jacobian_fn=depth_prior_jacobian, batch_size=65536)
         solution = problem.solve(linear_solver='schur_dense', eliminate='log_depth', normal_blocks_backend='warp',
                                  trust_region=tls.TrustRegionConfig(strategy='adaptive', damping_mode='diagonal'),
-                                 termination=tls.TerminationConfig(max_iterations=iterations, cost_tolerance=1e-6))
+                                 termination=tls.TerminationConfig(max_iterations=iterations, cost_tolerance=cfg.cost_tolerance))
         state, log_z[rays_used] = solution['poses'], solution['log_depth']
         chunks = []
         for idx in torch.arange(len(active), device=active.device).split(65536):
