@@ -108,6 +108,7 @@ class DMapConfig:
     flexglue: DenseFlexGlueConfig = field(default_factory=DenseFlexGlueConfig)
     ba: DenseBAConfig = field(default_factory=DenseBAConfig)
     romav2: DenseRoMaConfig = field(default_factory=DenseRoMaConfig)
+    use_raco_mask: bool = True  # require both match endpoints to be near RaCo keypoints
 
     def __post_init__(self):
         if self.correspondence_method not in ('romav2', 'flexglue'):
@@ -136,7 +137,7 @@ class DMapPipeline:
     def get_correspondences(self, sizes, pairs, grid):
         from torch_sfm.correspondence.dense import dense_matches
         return dense_matches(self.dataset.images, sizes, pairs, grid, self.cfg.correspondence_method,
-                             flexglue=self.cfg.flexglue, romav2=self.cfg.romav2)
+                             flexglue=self.cfg.flexglue, romav2=self.cfg.romav2, use_raco_mask=self.cfg.use_raco_mask)
 
     def run(self):
         grid = 64
@@ -159,11 +160,12 @@ class DMapPipeline:
 
 
 def run(manifest: Path, output: Path, matcher: Literal['romav2', 'flexglue'] = 'romav2',
-        omega_checkpoint: Path | None = None, neighbors: int = 8, colmap_dir: Path | None = None):
+        omega_checkpoint: Path | None = None, neighbors: int = 8, colmap_dir: Path | None = None, *,
+        use_raco_mask: bool = True):
     """File-oriented Python entry point for existing experiment scripts."""
     manifest = Path(manifest).expanduser().resolve()
     config = DMapConfig(correspondence_method=matcher, neighbors=neighbors, omega_checkpoint=omega_checkpoint,
-                        export_colmap=colmap_dir is not None)
+                        export_colmap=colmap_dir is not None, use_raco_mask=use_raco_mask)
     pipeline = DMapPipeline(config, manifest.parent, manifest=manifest)
     pipeline.reconstruction_path = Path(output)
     if colmap_dir is not None:

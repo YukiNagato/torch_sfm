@@ -106,19 +106,30 @@ def allowed_pixels(mask, xy, size):
     return valid
 
 
-@torch.inference_mode()
-def dense_matches(images, sizes, edges, grid, matcher, *, flexglue=None, romav2=None):
+def raco_keypoint_trees(images, sizes):
     from raco import RaCo
     from scipy.spatial import cKDTree
 
+    detector = RaCo(max_num_keypoints=4096).eval().cuda()
+    trees = []
+    for image, size in zip(images, sizes, strict=True):
+        rgb = rgb_tensor(image.image_path).float() / 255
+        points = detector.extract(rgb, resize=1024)['keypoints'][0].cpu().numpy()
+        inside = np.isfinite(points).all(1) & ((points >= 0) & (points < size)).all(1)
+        trees.append(cKDTree(points[inside] * (MATCH_SIZE / size)))
+    return trees
+
+
+@torch.inference_mode()
+def dense_matches(images, sizes, edges, grid, matcher, *, flexglue=None, romav2=None, use_raco_mask=True):
     if not edges:
         raise ValueError('Initial cameras and depths give no overlapping image pairs')
-    detector = RaCo(max_num_keypoints=4096).eval().cuda()
     sizes_np = sizes.numpy()
+    trees = raco_keypoint_trees(images, sizes_np) if use_raco_mask else None
     coord = (np.arange(grid) + .5) * MATCH_SIZE / grid
     grid_xy = np.stack(np.meshgrid(coord, coord), -1).reshape(-1, 2)
-    trees, masks, source_allowed = [], [], []
-    for image, size in zip(images, sizes_np, strict=True):
+    masks, source_allowed = [], []
+    for i, (image, size) in enumerate(zip(images, sizes_np, strict=True)):
         mask = None
         if image.mask_path:
             with Image.open(image.mask_path) as raster:
@@ -127,14 +138,11 @@ def dense_matches(images, sizes, edges, grid, matcher, *, flexglue=None, romav2=
                 if raster.mode not in ('1', 'L', 'I', 'F') and not raster.mode.startswith('I;16'):
                     raster = raster.convert('L')
                 mask = np.array(raster) != 0
-        rgb = rgb_tensor(image.image_path).float() / 255
-        points = detector.extract(rgb, resize=1024)['keypoints'][0].cpu().numpy()
-        inside = np.isfinite(points).all(1) & ((points >= 0) & (points < size)).all(1)
-        tree = cKDTree(points[inside] * (MATCH_SIZE / size))
-        trees.append(tree)
         masks.append(mask)
-        source_allowed.append(torch.from_numpy((tree.query(grid_xy)[0] <= 16) & allowed_pixels(mask, grid_xy, size)))
-    del detector
+        allowed = allowed_pixels(mask, grid_xy, size)
+        if trees is not None:
+            allowed &= trees[i].query(grid_xy)[0] <= 16
+        source_allowed.append(torch.from_numpy(allowed))
     requested = set(edges)
     pairs = sorted({tuple(sorted(e)) for e in requested})
     predictions = (roma_predictions(images, sizes, pairs, grid, romav2) if matcher == 'romav2'
@@ -145,8 +153,10 @@ def dense_matches(images, sizes, edges, grid, matcher, *, flexglue=None, romav2=
             continue
         idx = (valid.flatten().cpu() & source_allowed[s]).nonzero().flatten()
         pixels = xy.reshape(-1, 2).cpu()[idx]
-        keep = torch.from_numpy((trees[t].query(pixels.numpy())[0] <= 16)
-                                & allowed_pixels(masks[t], pixels.numpy(), sizes_np[t]))
+        keep = allowed_pixels(masks[t], pixels.numpy(), sizes_np[t])
+        if trees is not None:
+            keep &= trees[t].query(pixels.numpy())[0] <= 16
+        keep = torch.from_numpy(keep)
         idx = idx[keep]
         rows['anchor'].append(s * grid**2 + idx)
         rows['target'].append(torch.full_like(idx, t))
