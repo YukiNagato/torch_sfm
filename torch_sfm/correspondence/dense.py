@@ -26,6 +26,8 @@ class DenseFlexGlueConfig:
     filter_threshold: float = .75
     early_stop_decay: float | None = None
     max_distance_px: float = 3.  # cycle error in the 512×512 measurement frame
+    backend: Literal['float', 'fp8'] = 'float'
+    quantized_weights: str | None = None  # defaults to the FP8 release checkpoint
 
     def stride(self, grid):
         if self.feature_resize <= 0 or self.feature_resize % 32 or self.feature_resize % grid:
@@ -72,6 +74,10 @@ def flexglue_predictions(images, sizes, pairs, grid, config=None):
     from flexglue import DINOv3Descriptor, FlexGlue
 
     cfg = DenseFlexGlueConfig() if config is None else config
+    if cfg.backend not in ('float', 'fp8'):
+        raise ValueError('Dense FlexGlue backend must be float or fp8')
+    if cfg.quantized_weights is not None and (cfg.backend != 'fp8' or not cfg.quantized_weights):
+        raise ValueError('quantized_weights requires backend=fp8 and a nonempty checkpoint path')
     stride = cfg.stride(grid)
     if not (0 <= cfg.min_covisibility <= 1 and 0 <= cfg.filter_threshold <= 1 and cfg.max_distance_px >= 0):
         raise ValueError('Invalid FlexGlue covisibility, confidence or cycle threshold')
@@ -81,7 +87,14 @@ def flexglue_predictions(images, sizes, pairs, grid, config=None):
         rgb = rgb_tensor(image.image_path)[None].float() / 255
         features.append(descriptor({'image': rgb})['features'][0].cpu())
     del descriptor
-    model = FlexGlue(describe=False, refine=False).eval().cuda()
+    if cfg.backend == 'fp8':
+        from .flexglue import load_fp8_matcher
+        # The packed matcher's CuTe attention supports at most 4096 descriptor tokens.
+        height, width = features[0].shape[-2:]
+        attention = 'cute' if height * width <= 4096 else 'sdpa'
+        model = load_fp8_matcher(cfg.quantized_weights, 'cuda', attention_backend=attention)
+    else:
+        model = FlexGlue(describe=False, refine=False).eval().cuda()
     sizes = sizes.float().cuda()
     for start in range(0, len(pairs), 2):
         i, j = zip(*pairs[start:start + 2])

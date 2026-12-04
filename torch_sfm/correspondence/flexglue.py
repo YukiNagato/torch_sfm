@@ -97,6 +97,18 @@ class FlexGlueExtractor(Extractor):
         self.detector = self.descriptor = None
 
 
+def load_fp8_matcher(weights, device, **options):
+    try:
+        from flexglue_quantize import FlexGlue
+    except ModuleNotFoundError as error:
+        if error.name != 'flexglue_quantize':
+            raise
+        raise ImportError('FP8 matching requires the TorchSfM flexglue-fp8 extra') from error
+    model = FlexGlue(weights=weights, describe=False, refine=False, **options).eval().to(device)
+    model.compile(mode='reduce-overhead')
+    return model
+
+
 class FlexGlueMatcher(Matcher):
     requires_images = False
 
@@ -149,27 +161,20 @@ class FlexGlueMatcher(Matcher):
         if min(len(frame0.keypoints_2d), len(frame1.keypoints_2d)) == 0:
             return Matches(torch.empty((0, 2), dtype=torch.long), torch.empty(0))
         if self.model is None:
-            if self.config.backend == 'fp8':
-                try:
-                    from flexglue_quantize import FlexGlue
-                except ModuleNotFoundError as error:
-                    if error.name != 'flexglue_quantize':
-                        raise
-                    raise ImportError('FP8 matching requires the flexglue-quantize package; '
-                                      'install the TorchSfM flexglue-fp8 extra') from error
-                kw = dict(weights=self.config.quantized_weights)
-            else:
-                from flexglue import FlexGlue
-                kw = {} if self.config.weights is None else {'weights': self.config.weights}
-                kw['n_layers'] = self.config.n_layers
-            model = FlexGlue(describe=False, refine=False,
+            options = dict(
                 min_covisibility=self.config.min_covisibility,
                 early_stop_decay=self.config.early_stop_decay,
                 filter_threshold=self.config.filter_threshold,
-                max_distance_px=self.config.max_distance_px, **kw).eval().to(self.device)
+                max_distance_px=self.config.max_distance_px,
+            )
             if self.config.backend == 'fp8':
-                model.compile(mode='reduce-overhead')
-            self.model = model
+                self.model = load_fp8_matcher(self.config.quantized_weights, self.device, **options)
+            else:
+                from flexglue import FlexGlue
+                if self.config.weights is not None:
+                    options['weights'] = self.config.weights
+                self.model = FlexGlue(describe=False, refine=False, n_layers=self.config.n_layers,
+                                      **options).eval().to(self.device)
         # A packed checkpoint retains all layers; truncate at inference time.
         depth = {'n_layers': self.config.n_layers} if self.config.backend == 'fp8' else {}
         pred = self.model.match(self._input(frame0), self._input(frame1), sparse=True, **depth)
