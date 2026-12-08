@@ -66,10 +66,13 @@ def depth_tracks(result):
     return xyz, observations, errors[order], keypoints
 
 
-def write_ply(path, points):
-    vertices = np.empty(len(points), dtype=[('xyz', '<f4', 3), ('rgb', 'u1', 3)])
-    for i, p in enumerate(points):
-        vertices[i] = p.xyz, p.rgb
+def write_ply(path, points, rgb=None):
+    dtype = np.dtype([('xyz', '<f4', 3), ('rgb', 'u1', 3)])
+    if rgb is None:
+        vertices = np.fromiter(((p.xyz, p.rgb) for p in points), dtype=dtype)
+    else:
+        vertices = np.empty(len(points), dtype=dtype)
+        vertices['xyz'], vertices['rgb'] = points, rgb
     header = (f'ply\nformat binary_little_endian 1.0\nelement vertex {len(vertices)}\n'
               'property float x\nproperty float y\nproperty float z\n'
               'property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n')
@@ -100,8 +103,8 @@ def export_dmap(result, output):
         frames.append(Frame(frame_idx=index, frame_path=path, cam_idx=cam_idx, keypoints_2d=xy))
     model = BundleAdjustmentResult(result['rotations'], result['centers'], xyz, observations,
                                    result['registered'], result['intrinsics'], errors)
-    recon = export_colmap(frames, model, output / 'sparse' / '0', image_root)
-    write_ply(output / 'points3D.ply', recon.points3D.values())
+    recon = export_colmap(frames, model, output / 'sparse' / '0', image_root, write_text=False)
+    write_ply(output / 'points3D.ply', recon.xyz, recon.rgb)
     return recon
 
 

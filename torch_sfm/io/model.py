@@ -344,15 +344,14 @@ class Reconstruction:
                 cls._insert(records, record)
         return result
 
+    def _binary_file(self, name: str) -> bytes:
+        records = getattr(self, name)
+        self._check_ids(records)
+        return struct.pack("<Q", len(records)) + b"".join(records[key].to_binary() for key in sorted(records))
+
     def to_binary(self, path: Path | None = None) -> dict[str, bytes]:
         """Return COLMAP file contents and optionally write them to a directory."""
-        result = {}
-        for f in fields(self):
-            name = f.name
-            records = getattr(self, name)
-            self._check_ids(records)
-            result[f"{name}.bin"] = (struct.pack("<Q", len(records))
-                                     + b"".join(records[key].to_binary() for key in sorted(records)))
+        result = {f"{f.name}.bin": self._binary_file(f.name) for f in fields(self)}
         if path is not None:
             path.mkdir(parents=True, exist_ok=True)
             for name, data in result.items():

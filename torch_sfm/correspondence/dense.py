@@ -89,9 +89,11 @@ def flexglue_predictions(images, sizes, pairs, grid, config=None):
     del descriptor
     if cfg.backend == 'fp8':
         from .flexglue import load_fp8_matcher
-        # The packed matcher's CuTe attention supports at most 4096 descriptor tokens.
+        from flexglue_quantize import attention as fp8_attention
+        # Older matcher releases support up to a 64x64 descriptor grid.
+        max_tokens = getattr(fp8_attention, 'CUTE_MAX_KEY_TOKENS', 4096)
         height, width = features[0].shape[-2:]
-        attention = 'cute' if height * width <= 4096 else 'sdpa'
+        attention = 'cute' if height * width <= max_tokens else 'sdpa'
         model = load_fp8_matcher(cfg.quantized_weights, 'cuda', attention_backend=attention)
     else:
         model = FlexGlue(describe=False, refine=False).eval().cuda()
