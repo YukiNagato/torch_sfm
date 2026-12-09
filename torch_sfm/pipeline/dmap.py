@@ -1,5 +1,6 @@
 """Refine initial camera poses and depth maps from a TorchSfM dataset manifest."""
 from dataclasses import dataclass, field
+from math import isfinite
 from pathlib import Path
 from typing import Literal
 
@@ -15,7 +16,7 @@ from torch_sfm.io.manifest import DatasetManifest
 from torch_sfm.prior import vggt_omega
 
 
-def read_depth(path, grid):
+def read_depth(path, grid, depth_scale=1.0):
     if path.suffix.lower() == '.npy':
         depth = torch.from_numpy(np.load(path, allow_pickle=False))
     elif path.suffix.lower() == '.pt':
@@ -26,6 +27,10 @@ def read_depth(path, grid):
     if not isinstance(depth, torch.Tensor) or depth.ndim != 2:
         raise ValueError(f'{path} must contain a single H×W camera-Z depth map')
     depth = depth.double()
+    if depth_scale != 1.0:
+        if not isfinite(depth_scale) or depth_scale <= 0:
+            raise ValueError('depth_scale must be positive and finite')
+        depth = depth * depth_scale
     valid = depth.isfinite() & (depth > 0)
     # Exclude invalid samples from bilinear interpolation at grid centers.
     values = torch.stack((depth.masked_fill(~valid, 0.), valid.to(depth)))[None]
@@ -65,7 +70,7 @@ def align_prediction(poses, depths, known_poses, known_depths):
     return aligned, depths * scale
 
 
-def initialize(dataset, grid, checkpoint):
+def initialize(dataset, grid, checkpoint, depth_scale=1.0):
     images = dataset.images
     sizes = []
     for image in images:
@@ -76,7 +81,8 @@ def initialize(dataset, grid, checkpoint):
             sizes.append(frame.size)
     sizes = torch.tensor(sizes, dtype=torch.float64)
     known_poses = {i: torch.tensor(im.pose, dtype=torch.float64) for i, im in enumerate(images) if im.pose is not None}
-    known_depths = {i: read_depth(im.depth_path, grid) for i, im in enumerate(images) if im.depth_path is not None}
+    known_depths = {i: read_depth(im.depth_path, grid, depth_scale)
+                    for i, im in enumerate(images) if im.depth_path is not None}
     groups = {}
     for i, im in enumerate(images):
         groups.setdefault(im.cam_idx, []).append(i)
@@ -109,6 +115,7 @@ class DMapConfig:
     ba: DenseBAConfig = field(default_factory=DenseBAConfig)
     romav2: DenseRoMaConfig = field(default_factory=DenseRoMaConfig)
     use_raco_mask: bool = True  # require both match endpoints to be near RaCo keypoints
+    depth_scale: float = 1.0  # multiply file depths by this factor to match pose translation units
 
     def __post_init__(self):
         if self.correspondence_method not in ('romav2', 'flexglue'):
@@ -141,7 +148,7 @@ class DMapPipeline:
 
     def run(self):
         grid = 64
-        poses, depths, intrinsics, sizes = initialize(self.dataset, grid, self.cfg.omega_checkpoint)
+        poses, depths, intrinsics, sizes = initialize(self.dataset, grid, self.cfg.omega_checkpoint, self.cfg.depth_scale)
         pairs = self.get_view_pairs(poses, depths, intrinsics, sizes)
         matches = self.get_correspondences(sizes, pairs, grid)
         result = refine_poses(poses, depths, intrinsics, sizes, matches, config=self.cfg.ba)
@@ -161,11 +168,11 @@ class DMapPipeline:
 
 def run(manifest: Path, output: Path, matcher: Literal['romav2', 'flexglue'] = 'romav2',
         omega_checkpoint: Path | None = None, neighbors: int = 8, colmap_dir: Path | None = None, *,
-        use_raco_mask: bool = True):
+        use_raco_mask: bool = True, depth_scale: float = 1.0):
     """File-oriented Python entry point for existing experiment scripts."""
     manifest = Path(manifest).expanduser().resolve()
     config = DMapConfig(correspondence_method=matcher, neighbors=neighbors, omega_checkpoint=omega_checkpoint,
-                        export_colmap=colmap_dir is not None, use_raco_mask=use_raco_mask)
+                        export_colmap=colmap_dir is not None, use_raco_mask=use_raco_mask, depth_scale=depth_scale)
     pipeline = DMapPipeline(config, manifest.parent, manifest=manifest)
     pipeline.reconstruction_path = Path(output)
     if colmap_dir is not None:
