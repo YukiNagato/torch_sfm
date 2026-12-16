@@ -12,6 +12,7 @@ from torch.nn import functional as F
 from torch_sfm.correspondence.dense import DenseFlexGlueConfig, DenseRoMaConfig
 from torch_sfm.geometry.dense_ba import DenseBAConfig, refine_poses
 from torch_sfm.geometry.view_graph import frustum_overlap, select_pairs
+from torch_sfm.io.dmap_export import PointCloudConfig, export_dmap
 from torch_sfm.io.manifest import DatasetManifest
 from torch_sfm.prior import vggt_omega
 
@@ -117,6 +118,7 @@ class DMapConfig:
     use_raco_mask: bool = True  # require both match endpoints to be near RaCo keypoints
     depth_scale: float = 1.0  # multiply file depths by this factor to match pose translation units
     save_reconstruction: bool = True  # write the refined result to reconstruction.pt
+    point_cloud: PointCloudConfig = field(default_factory=PointCloudConfig)
 
     def __post_init__(self):
         if self.correspondence_method not in ('romav2', 'flexglue'):
@@ -148,6 +150,8 @@ class DMapPipeline:
                              flexglue=self.cfg.flexglue, romav2=self.cfg.romav2, use_raco_mask=self.cfg.use_raco_mask)
 
     def run(self):
+        if self.cfg.export_colmap:
+            self.cfg.point_cloud.validate()
         grid = 64
         poses, depths, intrinsics, sizes = initialize(self.dataset, grid, self.cfg.omega_checkpoint, self.cfg.depth_scale)
         pairs = self.get_view_pairs(poses, depths, intrinsics, sizes)
@@ -162,20 +166,22 @@ class DMapPipeline:
             self.reconstruction_path.parent.mkdir(parents=True, exist_ok=True)
             torch.save(result, self.reconstruction_path)
         if self.cfg.export_colmap:
-            from torch_sfm.io.dmap_export import export_dmap
-            export_dmap(result, self.colmap_dir)
+            export_dmap(result, self.colmap_dir, config=self.cfg.point_cloud)
         self.result = result
         return result
 
 
 def run(manifest: Path, output: Path, matcher: Literal['romav2', 'flexglue'] = 'romav2',
         omega_checkpoint: Path | None = None, neighbors: int = 8, colmap_dir: Path | None = None, *,
-        use_raco_mask: bool = True, depth_scale: float = 1.0, save_reconstruction: bool = True):
+        use_raco_mask: bool = True, depth_scale: float = 1.0, save_reconstruction: bool = True,
+        point_cloud: PointCloudConfig | None = None):
     """File-oriented Python entry point for existing experiment scripts."""
     manifest = Path(manifest).expanduser().resolve()
     config = DMapConfig(correspondence_method=matcher, neighbors=neighbors, omega_checkpoint=omega_checkpoint,
                         export_colmap=colmap_dir is not None, use_raco_mask=use_raco_mask, depth_scale=depth_scale,
                         save_reconstruction=save_reconstruction)
+    if point_cloud is not None:
+        config.point_cloud = point_cloud
     pipeline = DMapPipeline(config, manifest.parent, manifest=manifest)
     pipeline.reconstruction_path = Path(output)
     if colmap_dir is not None:
