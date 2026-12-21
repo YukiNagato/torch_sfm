@@ -141,7 +141,7 @@ class FlexGlueMatcher(Matcher):
         key = id(frame)
         entry = self._images.pop(key, None)
         source = frame.dense_features
-        if entry is None or entry[0] is not source:
+        if entry is None or entry[0] is not source or entry[2] is not frame.keypoints_2d:
             if source is None or frame.image_size is None:
                 raise ValueError('FlexGlue requires cached dense_features and image_size')
             height, width = frame.image_size
@@ -150,16 +150,13 @@ class FlexGlueMatcher(Matcher):
                         keypoints=frame.keypoints_2d[None].to(self.device),
                         image_size=torch.tensor([[width, height]], device=self.device,
                                                 dtype=torch.float32))
-            entry = (source, data)
+            entry = (source, data, frame.keypoints_2d)
         self._images[key] = entry
         while len(self._images) > self.config.gpu_cache_images:
             self._images.popitem(last=False)
         return entry[1]
 
-    @torch.inference_mode()
-    def match(self, frame0, frame1):
-        if min(len(frame0.keypoints_2d), len(frame1.keypoints_2d)) == 0:
-            return Matches(torch.empty((0, 2), dtype=torch.long), torch.empty(0))
+    def _load_model(self):
         if self.model is None:
             options = dict(
                 min_covisibility=self.config.min_covisibility,
@@ -175,6 +172,27 @@ class FlexGlueMatcher(Matcher):
                     options['weights'] = self.config.weights
                 self.model = FlexGlue(describe=False, refine=False, n_layers=self.config.n_layers,
                                       **options).eval().to(self.device)
+
+    @torch.inference_mode()
+    def track(self, frame0, frame1, n_layers):
+        """Predict subpixel target positions without snapping to target detections."""
+        if not len(frame0.keypoints_2d):
+            return torch.empty(0, 2), torch.empty(0)
+        self._load_model()
+        target = self._input(frame1).copy()
+        target.pop('keypoints')
+        pred = self.model.match(self._input(frame0), target, n_layers=n_layers,
+                                min_covisibility=0., early_stop_decay=None)
+        xy = pred['p2d0_i1'][0]
+        confidence = pred['confidence0'][0]
+        valid = pred['valid0'][0] & xy.isfinite().all(-1) & confidence.isfinite()
+        return xy.cpu(), confidence.masked_fill(~valid, 0).cpu()
+
+    @torch.inference_mode()
+    def match(self, frame0, frame1):
+        if min(len(frame0.keypoints_2d), len(frame1.keypoints_2d)) == 0:
+            return Matches(torch.empty((0, 2), dtype=torch.long), torch.empty(0))
+        self._load_model()
         # A packed checkpoint retains all layers; truncate at inference time.
         depth = {'n_layers': self.config.n_layers} if self.config.backend == 'fp8' else {}
         pred = self.model.match(self._input(frame0), self._input(frame1), sparse=True, **depth)

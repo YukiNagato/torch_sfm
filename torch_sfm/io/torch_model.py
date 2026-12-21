@@ -3,6 +3,7 @@
 from functools import cached_property
 from pathlib import Path
 import math
+import os
 import struct
 
 import numpy as np
@@ -170,3 +171,35 @@ def export_colmap(frames, result, path: Path, image_root: Path | None = None, *,
     if write_text:
         recon.to_txt(path)
     return recon
+
+
+def write_ply(path, points, rgb=None):
+    dtype = np.dtype([('xyz', '<f4', 3), ('rgb', 'u1', 3)])
+    if rgb is None:
+        vertices = np.fromiter(((p.xyz, p.rgb) for p in points), dtype=dtype)
+    else:
+        vertices = np.empty(len(points), dtype=dtype)
+        vertices['xyz'], vertices['rgb'] = points, rgb
+    header = (f'ply\nformat binary_little_endian 1.0\nelement vertex {len(vertices)}\n'
+              'property float x\nproperty float y\nproperty float z\n'
+              'property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n')
+    with path.open('wb') as file:
+        file.write(header.encode('ascii'))
+        vertices.tofile(file)
+
+
+def link_images(paths, output):
+    """Use a common image root, retaining subdirectories and refusing name collisions."""
+    paths = [Path(p).resolve(strict=True) for p in paths]
+    image_root = (output / 'images').resolve()
+    if not all(path.is_relative_to(image_root) for path in paths):
+        image_root = Path(os.path.commonpath([p.parent for p in paths]))
+    for path in paths:
+        link = output / 'images' / path.relative_to(image_root)
+        link.parent.mkdir(exist_ok=True, parents=True)
+        if link.exists() or link.is_symlink():
+            if link.resolve() != path:
+                raise FileExistsError(f'Exported image name is already in use: {link}')
+        else:
+            link.symlink_to(os.path.relpath(path, link.parent))
+    return image_root

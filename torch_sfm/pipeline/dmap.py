@@ -1,10 +1,8 @@
 """Refine initial camera poses and depth maps from a TorchSfM dataset manifest."""
 from dataclasses import dataclass, field
-from math import isfinite
 from pathlib import Path
 from typing import Literal
 
-import numpy as np
 from PIL import Image
 import torch
 from torch.nn import functional as F
@@ -12,26 +10,14 @@ from torch.nn import functional as F
 from torch_sfm.correspondence.dense import DenseFlexGlueConfig, DenseRoMaConfig
 from torch_sfm.geometry.dense_ba import DenseBAConfig, refine_poses
 from torch_sfm.geometry.view_graph import frustum_overlap, select_pairs
+from torch_sfm.io.depth import load_depth
 from torch_sfm.io.dmap_export import PointCloudConfig, export_dmap
 from torch_sfm.io.manifest import DatasetManifest
 from torch_sfm.prior import vggt_omega
 
 
 def read_depth(path, grid, depth_scale=1.0):
-    if path.suffix.lower() == '.npy':
-        depth = torch.from_numpy(np.load(path, allow_pickle=False))
-    elif path.suffix.lower() == '.pt':
-        depth = torch.load(path, weights_only=True, map_location='cpu')
-    else:
-        with Image.open(path) as image:
-            depth = torch.from_numpy(np.array(image))
-    if not isinstance(depth, torch.Tensor) or depth.ndim != 2:
-        raise ValueError(f'{path} must contain a single H×W camera-Z depth map')
-    depth = depth.double()
-    if depth_scale != 1.0:
-        if not isfinite(depth_scale) or depth_scale <= 0:
-            raise ValueError('depth_scale must be positive and finite')
-        depth = depth * depth_scale
+    depth = load_depth(path, depth_scale)
     valid = depth.isfinite() & (depth > 0)
     # Exclude invalid samples from bilinear interpolation at grid centers.
     values = torch.stack((depth.masked_fill(~valid, 0.), valid.to(depth)))[None]
@@ -109,7 +95,8 @@ def initialize(dataset, grid, checkpoint, depth_scale=1.0):
 @dataclass
 class DMapConfig:
     correspondence_method: Literal['romav2', 'flexglue'] = 'romav2'
-    neighbors: int = 8
+    neighbors: int = 8  # total reference budget per image
+    temporal_neighbors: int = field(default=0, kw_only=True)  # slots reserved for nearby frames in manifest order
     omega_checkpoint: Path | None = None
     export_colmap: bool = True
     flexglue: DenseFlexGlueConfig = field(default_factory=DenseFlexGlueConfig)
@@ -125,6 +112,8 @@ class DMapConfig:
             raise ValueError(f'Unknown dense matcher {self.correspondence_method!r}')
         if self.neighbors < 1:
             raise ValueError('The reference-view budget must be positive')
+        if not 0 <= self.temporal_neighbors <= self.neighbors:
+            raise ValueError('temporal_neighbors must be between zero and neighbors')
 
 
 class DMapPipeline:
@@ -142,7 +131,7 @@ class DMapPipeline:
         grid = depths.shape[-1]
         grid_k = intrinsics * (grid / sizes).repeat(1, 2)
         overlap = frustum_overlap(poses.numpy(), depths.numpy(), grid_k.numpy())
-        return select_pairs(overlap, self.cfg.neighbors, seed=0)
+        return select_pairs(overlap, self.cfg.neighbors, seed=0, temporal_neighbors=self.cfg.temporal_neighbors)
 
     def get_correspondences(self, sizes, pairs, grid):
         from torch_sfm.correspondence.dense import dense_matches
@@ -174,12 +163,12 @@ class DMapPipeline:
 def run(manifest: Path, output: Path, matcher: Literal['romav2', 'flexglue'] = 'romav2',
         omega_checkpoint: Path | None = None, neighbors: int = 8, colmap_dir: Path | None = None, *,
         use_raco_mask: bool = True, depth_scale: float = 1.0, save_reconstruction: bool = True,
-        point_cloud: PointCloudConfig | None = None):
+        point_cloud: PointCloudConfig | None = None, temporal_neighbors: int = 0):
     """File-oriented Python entry point for existing experiment scripts."""
     manifest = Path(manifest).expanduser().resolve()
     config = DMapConfig(correspondence_method=matcher, neighbors=neighbors, omega_checkpoint=omega_checkpoint,
                         export_colmap=colmap_dir is not None, use_raco_mask=use_raco_mask, depth_scale=depth_scale,
-                        save_reconstruction=save_reconstruction)
+                        save_reconstruction=save_reconstruction, temporal_neighbors=temporal_neighbors)
     if point_cloud is not None:
         config.point_cloud = point_cloud
     pipeline = DMapPipeline(config, manifest.parent, manifest=manifest)

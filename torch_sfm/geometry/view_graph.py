@@ -24,10 +24,12 @@ def frustum_overlap(poses, depth, k):
     return np.sqrt(coverage * coverage.T)
 
 
-def select_pairs(overlap, budget=16, seed=0):
-    """Sample targets independently per source using weighted effective resistance."""
+def select_pairs(overlap, budget=16, seed=0, *, temporal_neighbors=0):
+    """Reserve nearby overlapping frames by index, then fill the budget by leverage."""
     if budget < 1:
         raise ValueError('The per-source edge budget must be positive')
+    if not 0 <= temporal_neighbors <= budget:
+        raise ValueError('temporal_neighbors must be between zero and the reference-view budget')
     laplacian = np.diag(overlap.sum(axis=1)) - overlap
     inverse = np.linalg.pinv(laplacian, hermitian=True)
     resistance = inverse.diagonal()[:, None] + inverse.diagonal() - 2 * inverse
@@ -40,5 +42,9 @@ def select_pairs(overlap, budget=16, seed=0):
             continue
         weights = row[candidates]
         targets = rng.choice(candidates, min(budget, len(candidates)), replace=False, p=weights / weights.sum())
+        if temporal_neighbors:
+            # Keep the original draw order and skip targets already reserved by time.
+            nearest = np.argsort(np.abs(candidates - source), kind='stable')[:temporal_neighbors]
+            targets = list(dict.fromkeys([*candidates[nearest], *targets]))[:budget]
         edges.extend((source, int(target)) for target in targets)
     return sorted(edges)

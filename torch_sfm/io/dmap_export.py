@@ -1,14 +1,13 @@
 """Export a DMap depth reconstruction and its measured image observations."""
 import math
-import os
 from dataclasses import dataclass
 from pathlib import Path
 
-import numpy as np
 import torch
 from torch.nn import functional as F
 
-from .torch_model import export_colmap
+from .depth import smooth_depth
+from .torch_model import export_colmap, link_images, write_ply
 from ..core.storage import Frame
 from ..geometry.bundle_adjustment import BundleAdjustmentResult
 from ..geometry.dense_ba import pixel_rays
@@ -28,18 +27,6 @@ class PointCloudConfig:
             raise ValueError('min_parallax_deg must be between 0 and 90')
         if self.min_support < 1:
             raise ValueError('min_support must be at least 1')
-
-
-def smooth_depth(depth, max_relative_depth_range=.10):
-    """Reject invalid samples and local depth steps on the 64×64 BA raster."""
-    valid = depth.isfinite() & (depth > 0)
-    if max_relative_depth_range is None:
-        return valid
-    z = depth.masked_fill(~valid, 0.)[:, None]
-    high = F.max_pool2d(z, 3, 1, 1)
-    low = -F.max_pool2d(-z, 3, 1, 1)
-    mean = F.avg_pool2d(z, 3, 1, 1, count_include_pad=False)
-    return ((low > 0) & (high - low < max_relative_depth_range * mean))[:, 0]
 
 
 def depth_tracks(result, *, depth_mask=None, config: PointCloudConfig | None = None):
@@ -96,40 +83,16 @@ def depth_tracks(result, *, depth_mask=None, config: PointCloudConfig | None = N
     return xyz, observations, errors[order], keypoints
 
 
-def write_ply(path, points, rgb=None):
-    dtype = np.dtype([('xyz', '<f4', 3), ('rgb', 'u1', 3)])
-    if rgb is None:
-        vertices = np.fromiter(((p.xyz, p.rgb) for p in points), dtype=dtype)
-    else:
-        vertices = np.empty(len(points), dtype=dtype)
-        vertices['xyz'], vertices['rgb'] = points, rgb
-    header = (f'ply\nformat binary_little_endian 1.0\nelement vertex {len(vertices)}\n'
-              'property float x\nproperty float y\nproperty float z\n'
-              'property uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n')
-    with path.open('wb') as file:
-        file.write(header.encode('ascii'))
-        vertices.tofile(file)
-
-
 def export_dmap(result, output, *, depth_mask=None, config: PointCloudConfig | None = None):
     """Write sparse/0, a colored PLY and image links from a CPU DMap result."""
     if 'depth_support' not in result:
         raise ValueError('This reconstruction predates saved BA depth support. Rerun DMap to export trusted points.')
     output = Path(output)
     paths = [Path(p).resolve(strict=True) for p in result['image_paths']]
-    image_root = (output / 'images').resolve()
-    if not all(path.is_relative_to(image_root) for path in paths):
-        image_root = Path(os.path.commonpath([p.parent for p in paths]))
     xyz, observations, errors, keypoints = depth_tracks(result, depth_mask=depth_mask, config=config)
+    image_root = link_images(paths, output)
     frames = []
     for index, (path, cam_idx, xy) in enumerate(zip(paths, result['cam_idx'], keypoints, strict=True)):
-        link = output / 'images' / path.relative_to(image_root)
-        link.parent.mkdir(exist_ok=True, parents=True)
-        if link.exists() or link.is_symlink():
-            if link.resolve() != path:
-                raise FileExistsError(f'Exported image name is already in use: {link}')
-        else:
-            link.symlink_to(os.path.relpath(path, link.parent))
         frames.append(Frame(frame_idx=index, frame_path=path, cam_idx=cam_idx, keypoints_2d=xy))
     model = BundleAdjustmentResult(result['rotations'], result['centers'], xyz, observations,
                                    result['registered'], result['intrinsics'], errors)

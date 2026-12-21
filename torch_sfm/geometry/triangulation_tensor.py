@@ -666,6 +666,23 @@ class TensorTriangulator:
     def complete_and_merge(self):
         return {"completed": self._complete(), "merged": self._merge()}
 
+    def retriangulate_all(self):
+        """One parallel pass over every pair, without pair coverage or retry limits."""
+        s = self.storage
+        if not self.neighbors.max_degree:
+            return 0
+        ids = torch.where(s.obs_valid & (s.point_id == -1) & (self.degree > 0))[0]
+        batch = max(1, self.config.batch_max_observations // self.neighbors.max_degree)
+        added = 0
+        for start in range(0, len(ids), batch):
+            nodes = ids[start:start + batch]
+            added += self._continue(nodes, self.neighbors.padded(nodes), self.config.re_max_angle_error)
+        for src, dst in self._edge_batches(ids):
+            free = (src < dst) & (s.point_id[src] < 0) & (s.point_id[dst] < 0)
+            added += self._create(torch.stack((src[free], dst[free]), 1))
+        s.rebuild_tracks()
+        return added
+
     def retriangulate(self):
         s = self.storage
         added = 0
