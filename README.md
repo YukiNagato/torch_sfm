@@ -2,6 +2,12 @@
 
 TorchSfM is a structure-from-motion package built with **PyTorch** and optimized with **NVIDIA Warp**. It aims to make deep learning methods easier to integrate into SfM while maintaining high performance.
 
+## Recommended Workflow
+
+I recommend starting with [**LoopMap + DMap**](#dmap-style-pose-refinement). LoopMap initializes camera poses and depths, then DMap refines both using dense matches.
+
+For **video**, list frames in chronological order in `dataset.json` and enable temporal neighbors. For example, `--config.temporal-neighbors 4` reserves four of the default eight reference slots per frame for nearby overlapping frames. For unordered photos, leave `temporal_neighbors` at its default of `0`.
+
 ## Installation
 
 Install a CUDA-enabled PyTorch build appropriate for your system, then install from the repository root:
@@ -73,7 +79,7 @@ The [LaMAR example](examples/lamar_gluemap.py) includes data preparation, sequen
 
 ## DMap Style Pose Refinement
 
-Refine camera poses and depths with RoMa v2 or FlexGlue Using [DMap](https://openreview.net/forum?id=iikGG5Se3J) style pipeline. DMap selects up to eight overlapping targets per image, keeps dense matches near RaCo keypoints, and runs up to three BA rounds with fixed intrinsics. It uses the same `dataset.json` as GLOMAP. Each image may also specify its initial geometry:
+The [DMap](https://openreview.net/forum?id=iikGG5Se3J)-style pipeline refines camera poses and depths with RoMa v2 or FlexGlue. DMap selects up to eight overlapping targets per image, keeps dense matches near RaCo keypoints, and runs up to three BA rounds with fixed intrinsics. It uses the same `dataset.json` as GLOMAP. Each image may also specify its initial geometry:
 
 ```json
 {
@@ -85,21 +91,23 @@ Refine camera poses and depths with RoMa v2 or FlexGlue Using [DMap](https://ope
 
 `pose` is a 4×4 OpenCV camera-to-world matrix (+x right, +y down, +z forward). `depth_path` contains camera-Z depths in the same units as pose translations. Supply a 2D NumPy array, PyTorch tensor, or single-channel depth image covering the full undistorted RGB frame. Zero, negative and nonfinite depths are ignored. The optional GLOMAP image mask applies to both match endpoints.
 
-Omit either prior per image to fill it with VGGT-Ω. Supplied poses and depths take precedence. The prediction is aligned using supplied camera orientations and centers, with depth ratios providing scale when a baseline is unavailable. For a camera with `params: null`, DMap uses the median predicted intrinsics of its images. Complete inputs with calibrated cameras skip VGGT-Ω.
+DMap uses [LoopMap](https://github.com/facebookresearch/loopmap) to fill missing poses, depths and intrinsics. Supplied poses and depths take precedence. DMap aligns predictions to known camera poses and uses depth ratios for scale when no baseline is available. For a camera with `params: null`, it takes the median predicted intrinsics across its images. Complete inputs skip prior inference.
 
 ```bash
-pip install -e '.[romav2,omega]'  # or '.[flexglue,omega]'
+pip install -e '.[romav2,loopmap]'  # or '.[flexglue,loopmap]'
 python -m torch_sfm.pipeline.dmap --workspace /path/to/workspace
 ```
 
 DMap reads `workspace/dataset.json`. By default it writes the COLMAP model to `workspace/sparse/0`, the colored cloud to `workspace/points3D.ply`, and the refined poses, intrinsics and 64×64 depth maps to `workspace/reconstruction.pt`. The model uses image names relative to `workspace/images/`.
 
-Select FlexGlue with `--config.correspondence-method flexglue`, supply local VGGT-Ω weights with `--config.omega-checkpoint PATH`, or skip COLMAP export with `--config.no-export-colmap`. The same options are available in Python:
+LoopMap runs one pass in low-VRAM mode by default. Use `--config.loopmap-max-steps N` for exactly N passes. With `--config.loopmap-adaptive-stopping`, N becomes an upper bound (32 if omitted). These settings only affect initialization. Use `--config.loopmap-checkpoint PATH` for local weights, or install the `omega` extra and select `--config.prior vggt_omega`. Supplying `--config.omega-checkpoint PATH` also selects VGGT-Ω.
+
+Select FlexGlue with `--config.correspondence-method flexglue` or skip COLMAP export with `--config.no-export-colmap`. The same options are available in Python:
 
 ```python
 from pathlib import Path
 from torch_sfm.pipeline.dmap import DMapConfig, DMapPipeline
 
-config = DMapConfig(correspondence_method="flexglue")
+config = DMapConfig(correspondence_method="flexglue", loopmap_max_steps=8, loopmap_adaptive_stopping=True)
 result = DMapPipeline(config, Path("workspace")).run()
 ```

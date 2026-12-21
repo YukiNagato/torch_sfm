@@ -65,6 +65,9 @@ romav2 = [
 moge = [
     "moge @ git+https://github.com/microsoft/MoGe.git@74fbce054ebed49800de42d0ad0e83495065719a",
 ]
+loopmap = [
+    "loopmap @ git+https://github.com/facebookresearch/loopmap.git@7b8a2a7762b6545a3fb1912db3787881d6349a1a",
+]
 omega = [
     "vggt-omega @ git+https://github.com/facebookresearch/vggt-omega.git@48b23c8ce72c9a8fcf987f0d7f43d8e4870759f6",
     "huggingface-hub",

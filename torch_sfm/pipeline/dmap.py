@@ -13,7 +13,9 @@ from torch_sfm.geometry.view_graph import frustum_overlap, select_pairs
 from torch_sfm.io.depth import load_depth
 from torch_sfm.io.dmap_export import PointCloudConfig, export_dmap
 from torch_sfm.io.manifest import DatasetManifest
-from torch_sfm.prior import vggt_omega
+from torch_sfm.prior import loopmap, vggt_omega
+
+Prior = Literal['loopmap', 'vggt_omega']
 
 
 def read_depth(path, grid, depth_scale=1.0):
@@ -57,7 +59,8 @@ def align_prediction(poses, depths, known_poses, known_depths):
     return aligned, depths * scale
 
 
-def initialize(dataset, grid, checkpoint, depth_scale=1.0):
+def initialize(dataset, grid, checkpoint=None, depth_scale=1.0, *, prior: Prior = 'loopmap',
+               loopmap_max_steps=None, loopmap_adaptive_stopping=False):
     images = dataset.images
     sizes = []
     for image in images:
@@ -75,7 +78,14 @@ def initialize(dataset, grid, checkpoint, depth_scale=1.0):
         groups.setdefault(im.cam_idx, []).append(i)
     missing_geometry = min(len(known_poses), len(known_depths)) < len(images)
     if missing_geometry or any(dataset.cameras[key].params is None for key in groups):
-        poses, depth, predicted_k = vggt_omega.predict(images, sizes, grid, checkpoint)
+        if prior == 'loopmap':
+            poses, depth, predicted_k = loopmap.predict(
+                images, sizes, grid, checkpoint, max_steps=loopmap_max_steps,
+                adaptive_stopping=loopmap_adaptive_stopping)
+        elif prior == 'vggt_omega':
+            poses, depth, predicted_k = vggt_omega.predict(images, sizes, grid, checkpoint)
+        else:
+            raise ValueError(f'Unknown DMap prior {prior!r}')
     if missing_geometry:
         poses, depth = align_prediction(poses, depth, known_poses, known_depths)
     else:
@@ -97,6 +107,10 @@ class DMapConfig:
     correspondence_method: Literal['romav2', 'flexglue'] = 'romav2'
     neighbors: int = 8  # total reference budget per image
     temporal_neighbors: int = field(default=0, kw_only=True)  # slots reserved for nearby frames in manifest order
+    prior: Prior = field(default='loopmap', kw_only=True)
+    loopmap_checkpoint: Path | None = field(default=None, kw_only=True)
+    loopmap_max_steps: int | None = field(default=None, kw_only=True)  # fixed passes (1) or adaptive cap (32)
+    loopmap_adaptive_stopping: bool = field(default=False, kw_only=True)
     omega_checkpoint: Path | None = None
     export_colmap: bool = True
     flexglue: DenseFlexGlueConfig = field(default_factory=DenseFlexGlueConfig)
@@ -108,6 +122,15 @@ class DMapConfig:
     point_cloud: PointCloudConfig = field(default_factory=PointCloudConfig)
 
     def __post_init__(self):
+        if self.prior not in ('loopmap', 'vggt_omega'):
+            raise ValueError(f'Unknown DMap prior {self.prior!r}')
+        if self.omega_checkpoint is not None:  # Existing callers selected VGGT-Ω with this option.
+            self.prior = 'vggt_omega'
+        if self.prior != 'loopmap' and (self.loopmap_checkpoint is not None or
+                                        self.loopmap_max_steps is not None or self.loopmap_adaptive_stopping):
+            raise ValueError('LoopMap options cannot be combined with VGGT-Ω')
+        if self.loopmap_max_steps is not None and self.loopmap_max_steps < 1:
+            raise ValueError('loopmap_max_steps must be positive')
         if self.correspondence_method not in ('romav2', 'flexglue'):
             raise ValueError(f'Unknown dense matcher {self.correspondence_method!r}')
         if self.neighbors < 1:
@@ -142,7 +165,11 @@ class DMapPipeline:
         if self.cfg.export_colmap:
             self.cfg.point_cloud.validate()
         grid = 64
-        poses, depths, intrinsics, sizes = initialize(self.dataset, grid, self.cfg.omega_checkpoint, self.cfg.depth_scale)
+        cfg = self.cfg
+        checkpoint = cfg.loopmap_checkpoint if cfg.prior == 'loopmap' else cfg.omega_checkpoint
+        poses, depths, intrinsics, sizes = initialize(
+            self.dataset, grid, checkpoint, cfg.depth_scale, prior=cfg.prior,
+            loopmap_max_steps=cfg.loopmap_max_steps, loopmap_adaptive_stopping=cfg.loopmap_adaptive_stopping)
         pairs = self.get_view_pairs(poses, depths, intrinsics, sizes)
         matches = self.get_correspondences(sizes, pairs, grid)
         result = refine_poses(poses, depths, intrinsics, sizes, matches, config=self.cfg.ba)
@@ -163,10 +190,14 @@ class DMapPipeline:
 def run(manifest: Path, output: Path, matcher: Literal['romav2', 'flexglue'] = 'romav2',
         omega_checkpoint: Path | None = None, neighbors: int = 8, colmap_dir: Path | None = None, *,
         use_raco_mask: bool = True, depth_scale: float = 1.0, save_reconstruction: bool = True,
-        point_cloud: PointCloudConfig | None = None, temporal_neighbors: int = 0):
+        point_cloud: PointCloudConfig | None = None, temporal_neighbors: int = 0,
+        prior: Prior = 'loopmap', loopmap_checkpoint: Path | None = None,
+        loopmap_max_steps: int | None = None, loopmap_adaptive_stopping: bool = False):
     """File-oriented Python entry point for existing experiment scripts."""
     manifest = Path(manifest).expanduser().resolve()
     config = DMapConfig(correspondence_method=matcher, neighbors=neighbors, omega_checkpoint=omega_checkpoint,
+                        prior=prior, loopmap_checkpoint=loopmap_checkpoint, loopmap_max_steps=loopmap_max_steps,
+                        loopmap_adaptive_stopping=loopmap_adaptive_stopping,
                         export_colmap=colmap_dir is not None, use_raco_mask=use_raco_mask, depth_scale=depth_scale,
                         save_reconstruction=save_reconstruction, temporal_neighbors=temporal_neighbors)
     if point_cloud is not None:
